@@ -8,7 +8,6 @@ rename is atomic; the complete set of renames is not globally atomic.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +17,12 @@ import shlex
 import tempfile
 
 from . import fw
+
+try:
+    import fcntl
+except ImportError:          # Windows: no fcntl; the state-directory lock uses msvcrt instead
+    fcntl = None
+    import msvcrt
 
 
 class BundleError(RuntimeError):
@@ -157,6 +162,8 @@ def _json(value):
 
 
 def _sync_dir(path):
+    if os.name == "nt":      # Windows can neither open nor fsync a directory; NTFS journals the rename
+        return
     fd = os.open(str(path), os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -215,13 +222,21 @@ def _local_lock(state_dir):
     _sync_dir(state_dir.parent)
     with (state_dir / ".lock").open("a+b") as stream:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
+            if fcntl is not None:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except (BlockingIOError if fcntl is not None else OSError) as exc:
             raise ConflictError("another process is using %s" % state_dir) from exc
         try:
             yield
         finally:
-            fcntl.flock(stream, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+            else:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def _metadata(value, *, allow_empty=False):
